@@ -26,7 +26,7 @@ from app.services.stem_separation.spectral_fallback import SpectralFallbackProvi
 from app.services.stem_separation.stemconsole_provider import StemConsoleProvider
 from app.storage import get_stems_dir
 
-_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="chordai-worker")
+_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chordai-worker")
 _cancel_flags: dict[str, threading.Event] = {}
 
 

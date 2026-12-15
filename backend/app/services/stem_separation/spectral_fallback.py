@@ -1,8 +1,9 @@
 """
 CPU-ready DSP 4-stem separator fallback (HPSS + mid/side + Butterworth band filters).
-Produces synchronized WAV stems (vocals, drums, bass, other) when neural Demucs is not installed.
+Streams audio in padded ~15-second chunks so peak memory stays under ~60 MB on 512 MB containers.
 """
 
+import gc
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -11,8 +12,10 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import butter, sosfiltfilt
 
-from app.services.audio_io import compute_waveform_peaks, convert_wav_to_stereo_44k
+from app.services.audio_io import convert_wav_to_stereo_44k
 from app.services.stem_separation.base import StemOutput, StemSeparationProvider
+
+STEM_NAMES = ("vocals", "drums", "bass", "other")
 
 
 def _butter_bandpass(low_hz: Optional[float], high_hz: Optional[float], sr: int, order: int = 4):
@@ -23,6 +26,32 @@ def _butter_bandpass(low_hz: Optional[float], high_hz: Optional[float], sr: int,
         return butter(order, max(low_hz / nyq, 0.001), btype="high", output="sos")
     assert low_hz is not None and high_hz is not None
     return butter(order, [max(low_hz / nyq, 0.001), min(high_hz / nyq, 0.99)], btype="band", output="sos")
+
+
+def _update_bin_peaks(
+    bin_peaks: np.ndarray,
+    arr: np.ndarray,
+    pos: int,
+    num_samples: int,
+    num_bins: int = 600,
+) -> None:
+    """Update global 600-bin waveform peaks incrementally from a written stereo chunk."""
+    if arr.size == 0 or num_samples <= 0:
+        return
+    mono_abs = np.abs(np.mean(arr, axis=1))
+    chunk_len = len(mono_abs)
+    start_bin = int((pos * num_bins) // num_samples)
+    end_bin = min(num_bins - 1, int(((pos + chunk_len - 1) * num_bins) // num_samples))
+
+    for b in range(start_bin, end_bin + 1):
+        b_start = int((b * num_samples) // num_bins) - pos
+        b_end = int(((b + 1) * num_samples) // num_bins) - pos
+        s0 = max(0, b_start)
+        s1 = min(chunk_len, max(b_end, s0 + 1))
+        if s0 < s1:
+            local_max = float(np.max(mono_abs[s0:s1]))
+            if local_max > bin_peaks[b]:
+                bin_peaks[b] = local_max
 
 
 class SpectralFallbackProvider(StemSeparationProvider):
@@ -42,76 +71,103 @@ class SpectralFallbackProvider(StemSeparationProvider):
         stereo_wav = output_dir / "_input_44k.wav"
 
         if progress_cb:
-            progress_cb(15, "Normalizing audio to 44.1 kHz stereo...")
+            progress_cb(12, "Normalizing audio to 44.1 kHz stereo...")
         sr, duration = convert_wav_to_stereo_44k(audio_path, stereo_wav)
 
-        samples, sr = sf.read(str(stereo_wav), dtype="float32")
-        if samples.ndim == 1:
-            samples = np.column_stack([samples, samples])
-        left = samples[:, 0]
-        right = samples[:, 1]
-        num_samples = len(left)
+        num_bins = 600
+        peak_arrays: Dict[str, np.ndarray] = {name: np.zeros(num_bins, dtype=np.float32) for name in STEM_NAMES}
+        out_paths: Dict[str, Path] = {name: output_dir / f"{name}.wav" for name in STEM_NAMES}
 
-        if progress_cb:
-            progress_cb(35, "Separating harmonic and percussive components...")
+        with sf.SoundFile(str(stereo_wav), "r") as infile:
+            num_samples = infile.frames
+            sr = infile.samplerate
 
-        # Mid/Side decomposition
-        mid = 0.5 * (left + right)
-        side = 0.5 * (left - right)
+            sos_low = _butter_bandpass(None, 180.0, sr)
+            sos_voc = _butter_bandpass(220.0, 4500.0, sr)
 
-        # HPSS on mid and side
-        mid_harm, mid_perc = librosa.effects.hpss(mid, margin=2.0)
-        side_harm, side_perc = librosa.effects.hpss(side, margin=2.0)
+            chunk_samples = 15 * sr
+            pad_samples = sr
 
-        if progress_cb:
-            progress_cb(60, "Isolating bass, drums, vocals, and accompaniment bands...")
+            writers: Dict[str, sf.SoundFile] = {
+                name: sf.SoundFile(str(out_paths[name]), mode="w", samplerate=sr, channels=2, subtype="PCM_16")
+                for name in STEM_NAMES
+            }
 
-        # 1. Bass (< 180 Hz harmonic mid)
-        sos_low = _butter_bandpass(None, 180.0, sr)
-        bass_mono = sosfiltfilt(sos_low, mid_harm)
-        bass = np.column_stack([bass_mono, bass_mono])
+            try:
+                pos = 0
+                while pos < num_samples:
+                    valid_end = min(num_samples, pos + chunk_samples)
+                    read_start = max(0, pos - pad_samples)
+                    read_end = min(num_samples, valid_end + pad_samples)
+                    trim_start = pos - read_start
+                    valid_len = valid_end - pos
 
-        # 2. Drums (percussive mid + side)
-        drums_l = mid_perc + side_perc
-        drums_r = mid_perc - side_perc
-        drums = np.column_stack([drums_l, drums_r])
+                    infile.seek(read_start)
+                    chunk = infile.read(read_end - read_start, dtype="float32", always_2d=True)
+                    if chunk.shape[1] == 1:
+                        chunk = np.column_stack([chunk[:, 0], chunk[:, 0]])
+                    elif chunk.shape[1] > 2:
+                        chunk = chunk[:, :2]
 
-        # 3. Vocals (center-panned harmonic 220 Hz - 4.5 kHz)
-        sos_voc = _butter_bandpass(220.0, 4500.0, sr)
-        vocals_mono = sosfiltfilt(sos_voc, mid_harm) * 0.92
-        vocals = np.column_stack([vocals_mono, vocals_mono])
+                    left = chunk[:, 0]
+                    right = chunk[:, 1]
+                    mid = 0.5 * (left + right)
+                    side = 0.5 * (left - right)
 
-        # 4. Other (residual so stems sum cleanly toward original)
-        other = samples - (bass + drums + vocals)
+                    mid_harm, mid_perc = librosa.effects.hpss(mid, margin=2.0)
+                    _, side_perc = librosa.effects.hpss(side, margin=2.0)
 
-        stem_arrays: Dict[str, np.ndarray] = {
-            "vocals": vocals,
-            "drums": drums,
-            "bass": bass,
-            "other": other,
-        }
+                    bass_mono = sosfiltfilt(sos_low, mid_harm)
+                    vocals_mono = sosfiltfilt(sos_voc, mid_harm) * 0.92
+
+                    # Slice out padding before allocating stereo stem arrays
+                    v_sl = slice(trim_start, trim_start + valid_len)
+                    bass = np.column_stack([bass_mono[v_sl], bass_mono[v_sl]])
+                    drums = np.column_stack([mid_perc[v_sl] + side_perc[v_sl], mid_perc[v_sl] - side_perc[v_sl]])
+                    vocals = np.column_stack([vocals_mono[v_sl], vocals_mono[v_sl]])
+                    other = chunk[v_sl] - (bass + drums + vocals)
+
+                    stem_chunks = {
+                        "vocals": vocals,
+                        "drums": drums,
+                        "bass": bass,
+                        "other": other,
+                    }
+
+                    for name, arr in stem_chunks.items():
+                        clipped = np.clip(arr, -1.0, 1.0).astype(np.float32)
+                        writers[name].write(clipped)
+                        _update_bin_peaks(peak_arrays[name], clipped, pos, num_samples, num_bins=num_bins)
+
+                    pos = valid_end
+                    if progress_cb and num_samples > 0:
+                        pct = 20 + int(75 * pos / num_samples)
+                        progress_cb(pct, f"Separating stems ({int(100 * pos / num_samples)}%)...")
+
+                    del chunk, left, right, mid, side, mid_harm, mid_perc, side_perc
+                    del bass_mono, vocals_mono, bass, drums, vocals, other, stem_chunks
+            finally:
+                for w in writers.values():
+                    w.close()
+
+        gc.collect()
 
         outputs: List[StemOutput] = []
-        total_stems = len(stem_arrays)
-        for idx, (inst_name, arr) in enumerate(stem_arrays.items()):
-            # Ensure exact sample count and clip safely
-            arr = np.clip(arr[:num_samples], -1.0, 1.0).astype(np.float32)
-            out_path = output_dir / f"{inst_name}.wav"
-            sf.write(str(out_path), arr, sr, subtype="PCM_16")
-            peaks = compute_waveform_peaks(arr, num_bins=600)
+        for name in STEM_NAMES:
+            peaks = peak_arrays[name]
+            max_val = float(np.max(peaks)) if peaks.size else 0.0
+            norm_peaks = [round(float(v / max_val), 4) for v in peaks] if max_val > 1e-8 else [0.0] * num_bins
             outputs.append(
                 StemOutput(
-                    instrument_name=inst_name,
-                    file_path=out_path,
+                    instrument_name=name,
+                    file_path=out_paths[name],
                     duration=round(duration, 3),
                     sample_rate=sr,
-                    waveform_peaks=peaks,
+                    waveform_peaks=norm_peaks,
                     model_name=self.name,
                     is_experimental=False,
                 )
             )
-            if progress_cb:
-                progress_cb(70 + int(25 * (idx + 1) / total_stems), f"Exported {inst_name} stem")
 
         if stereo_wav.exists():
             stereo_wav.unlink(missing_ok=True)
