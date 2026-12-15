@@ -1,0 +1,50 @@
+# Environment & secret files
+.env
+.env.local
+.env.development
+.env.production
+.env.*.local
+**/.env
+**/.env.local
+**/.env.development
+**/.env.production
+**/.env.*.local
+!.env.example
+!**/.env.example
+
+# Private keys, Android local config & build artifacts
+*.jks
+*.keystore
+*.pem
+*.key
+android/keystore.properties
+android/local.properties
+android/.gradle/
+android/.gradle-tool/
+android/build/
+android/app/build/
+android/app/src/main/assets/
+*.apk
+
+# Databases, user audio & runtime data
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & backend caches
+backend/.venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+
+# Node & Next.js build outputs
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.cloudflare/
+frontend/.impeccable/
+
+# OS & editor files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+# Optional ML / Neural Models (Install when GPU or extra RAM/CPU time is available)
+# Note: Check model weight licenses in docs/LICENSE_AND_ATTRIBUTION.md before commercial deployment.
+torch>=2.4.0
+torchaudio>=2.4.0
+demucs>=4.0.1
+onnxruntime>=1.19.2
+# Optional Beat This! tracker:
+# git+https://github.com/CPJKU/beat_this.git
